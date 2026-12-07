@@ -104,6 +104,10 @@ struct dab_state_t
 
 void init_dab_state(struct dab_state_t **dab, void* device_state, void (* eti_callback)(uint8_t *eti));
 void dab_process_frame(struct dab_state_t *dab);
+/* Emit ntf transmission frames (4 ETI frames each) without content, to keep
+   the ETI stream continuous in time while there is no usable signal. Does
+   nothing before the first lock. */
+void dab_fill_gap(struct dab_state_t *dab, int ntf);
 /* The demodulator lost synchronisation: drop the lock and the CIF history. */
 void dab_reset_sync(struct dab_state_t *dab);
 

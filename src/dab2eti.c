@@ -160,6 +160,7 @@ static void *rdemod_thread_fn(void *arg)
   struct rdemod_t *rd = rdemod_create(&rdemod_cfg, src_read, src_ctx);
   uint64_t overflows = 0;
   unsigned long resyncs = 0;
+  double last_pos = -1;
 
   if (!rd) {
     fprintf(stderr, "Failed to create demodulator\n");
@@ -176,12 +177,26 @@ static void *rdemod_thread_fn(void *arg)
     int r = rdemod_next_frame(rd, &dab->tfs[dab->tfidx]);
     if (r < 0)
       break;
+    if (r == 1) {
+      /* transmission frames skipped while resynchronising: keep the ETI
+         stream continuous in time (DABlin paces by its own clock and would
+         otherwise play a burst of audio after the gap) */
+      double pos = rdemod_frame_position(rd);
+      if (last_pos >= 0) {
+        long skipped = lround((pos - last_pos) / 196608.0) - 1;
+        if (skipped > 0 && skipped < 1000)
+          dab_fill_gap(dab, (int)skipped);
+      }
+      last_pos = pos;
+    }
     if (rdemod_resyncs(rd) != resyncs) {
       /* the sample timing jumped: the CIF history is useless now */
       resyncs = rdemod_resyncs(rd);
       dab_reset_sync(dab);
-      if (r == 1)
+      if (r == 1) {
+        dab_fill_gap(dab, 1); /* this frame is dropped, its time slot is not */
         continue;
+      }
     }
     if (r == 1)
       dab_process_frame(dab);

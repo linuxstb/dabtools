@@ -67,6 +67,7 @@ struct rdemod_t {
   int lock_cnt;
   double sym_level;
   int acq_failures;
+  double last_frame_pos;
 
   /* status */
   uint64_t frames;
@@ -385,6 +386,7 @@ static double mean_power(struct rdemod_t *d, int64_t n0, int n)
 static int track(struct rdemod_t *d, struct demapped_transmission_frame_t *tf)
 {
   const double fs = d->frame_start;
+  d->last_frame_pos = fs;
   const double eps = d->drift / T_F;
   const double sym_len = T_S * (1.0 + eps);
 
@@ -542,6 +544,11 @@ int rdemod_next_frame(struct rdemod_t *d, struct demapped_transmission_frame_t *
       return r;
   }
   return track(d, tf);
+}
+
+double rdemod_frame_position(const struct rdemod_t *d)
+{
+  return d->last_frame_pos;
 }
 
 unsigned long rdemod_resyncs(const struct rdemod_t *d)

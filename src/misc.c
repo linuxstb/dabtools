@@ -238,6 +238,31 @@ int init_eti(uint8_t* eti,struct ens_info_t *info)
   return i;
 }
 
+static void finish_eti(struct dab_state_t* dab, uint8_t *eti, int e1, int e);
+
+/* An ETI frame with the current ensemble structure but without content
+   (FIBs fail their CRC, sub-channels contain zeros). Used to keep the ETI
+   stream continuous in time while there is no usable signal, so that the
+   consumer neither starves nor receives a burst of frames afterwards. */
+void create_filler_eti(struct dab_state_t* dab)
+{
+  struct ens_info_t *info = &dab->ens_info;
+  uint8_t eti[6144];
+  int i;
+
+  int e1 = init_eti(eti, info);
+  memset(eti + e1, 0, 96);
+  int e = e1 + 96;
+  for (i = 0; i < 64; i++) {
+    if (info->subchans[i].id >= 0) {
+      int n = info->subchans[i].bitrate * 3;
+      memset(eti + e, 0, n);
+      e += n;
+    }
+  }
+  finish_eti(dab, eti, e1, e);
+}
+
 static uint8_t cif_time_deinterleaved[3072*18];
 static uint8_t dpbuf[3072*4*18];
 
@@ -302,6 +327,14 @@ void create_eti(struct dab_state_t* dab)
       e += obytes;
     }
   }
+
+  finish_eti(dab, eti, e1, e);
+}
+
+/* Append EOF and TIST, pad, deliver the frame and advance the CIF count. */
+static void finish_eti(struct dab_state_t* dab, uint8_t *eti, int e1, int e)
+{
+  struct ens_info_t *info = &dab->ens_info;
 
   // EOF - CRC
   int crc = calc_crc(eti+e1,e-e1,crctab_1021,0xffff);

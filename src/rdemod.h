@@ -51,6 +51,10 @@ void rdemod_resync(struct rdemod_t *d);
    acquiring), -1 at end of input. */
 int rdemod_next_frame(struct rdemod_t *d, struct demapped_transmission_frame_t *tf);
 
+/* Absolute input sample index of the frame returned last; the difference
+   between two frames tells how many transmission frames were skipped. */
+double rdemod_frame_position(const struct rdemod_t *d);
+
 /* Number of synchronisation losses so far. */
 unsigned long rdemod_resyncs(const struct rdemod_t *d);
 

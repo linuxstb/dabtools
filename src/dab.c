@@ -45,6 +45,16 @@ void dab_reset_sync(struct dab_state_t *dab)
   dab->tfidx = 0;
 }
 
+void dab_fill_gap(struct dab_state_t *dab, int ntf)
+{
+  int i;
+  /* only once the ensemble structure is known, i.e. after the first lock */
+  if (!dab->ens_info_shown)
+    return;
+  for (i = 0; i < 4 * ntf; i++)
+    create_filler_eti(dab);
+}
+
 void dab_process_frame(struct dab_state_t *dab)
 {
   int i;
@@ -71,6 +81,7 @@ void dab_process_frame(struct dab_state_t *dab)
     dab->okcount = 0;
     if (dab->locked && ++dab->badcount >= FIB_CRC_UNLOCK_COUNT_TRESHOLD) {
       dab_reset_sync(dab);
+      dab_fill_gap(dab, 1);
       return;
     }
   }
@@ -92,6 +103,7 @@ void dab_process_frame(struct dab_state_t *dab)
       dab->cifs_msc[dab->ncifs++] = dab->tfs[dab->tfidx].msc_symbols_demapped[36];
 	  dab->cifs_fibs[dab->ncifs] = dab->tfs[dab->tfidx].fibs.FIB[9];
       dab->cifs_msc[dab->ncifs++] = dab->tfs[dab->tfidx].msc_symbols_demapped[54];
+      dab_fill_gap(dab, 1); /* keep the ETI stream continuous after a re-lock */
     } else {
       if (!dab->ens_info_shown) {
         dump_ens_info(&dab->ens_info);
@@ -113,5 +125,7 @@ void dab_process_frame(struct dab_state_t *dab)
       }
     }
     dab->tfidx = (dab->tfidx + 1) % 5;
+  } else {
+    dab_fill_gap(dab, 1);
   }
 }
