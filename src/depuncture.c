@@ -29,17 +29,14 @@
 
 #define BLKSIZE 128
 
-/* Viterbi symbol values 0->127 1->129 erasure->128 */
+/* Erasure value for punctured bits */
 #define OFFSET 128
 
-/* 0 is a "strong 0" and 255 is a "strong 1" */
+/* Input bits are soft values: 0 is a "strong 0", 255 is a "strong 1",
+   128 means "no information". All demodulators deliver this format. */
 static inline int to_viterbi(int x)
 {
-#ifdef ENABLE_SPIRAL_VITERBI
-  return ((x == 0) ? 0 : 255);
-#else
-  return (OFFSET-1) + 2*x;
-#endif
+  return x;
 }
 
 void fic_depuncture(uint8_t *obuf, uint8_t *inbuf)

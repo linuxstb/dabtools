@@ -46,6 +46,8 @@ include_directories(${RTLSDR_INCLUDE_DIRS})
 # fftw3
 pkg_check_modules(FFTW3 fftw3 REQUIRED )
 include_directories(${FFTW3_INCLUDE_DIRS})
+pkg_check_modules(FFTW3F fftw3f REQUIRED )
+include_directories(${FFTW3F_INCLUDE_DIRS})
 
 
 ########################################################################
@@ -58,6 +60,8 @@ list(APPEND dabtools_sources
     depuncture.c
     fic.c
     input_sdr.c
+    rdemod.c
+    iq_ring.c
     input_wf.c
     misc.c
     sdr_fifo.c
@@ -89,7 +93,7 @@ endif()
 
 add_executable(dab2eti ${dabtools_sources})
 add_executable(eti2mpa eti2mpa.c)
-target_link_libraries(dab2eti m ${CMAKE_THREAD_LIBS_INIT} ${FFTW3_LIBRARIES} ${RTLSDR_LIBRARIES})
+target_link_libraries(dab2eti m ${CMAKE_THREAD_LIBS_INIT} ${FFTW3_LIBRARIES} ${FFTW3F_LIBRARIES} ${RTLSDR_LIBRARIES})
 
 install(TARGETS
     dab2eti

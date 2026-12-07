@@ -27,6 +27,9 @@ struct tf_fibs_t {
 // treshold values for the FIB CRC check to detect signal lock
 #define FIB_CRC_LOCK_VALUE_TRESHOLD 9
 #define FIB_CRC_LOCK_COUNT_TRESHOLD 10
+/* once locked, the lock is only dropped after this many bad frames in a row
+   (short fades must not flush the time de-interleaver) */
+#define FIB_CRC_UNLOCK_COUNT_TRESHOLD 8
 
 struct demapped_transmission_frame_t {
   uint8_t has_fic;        /* Is there any FIC information at all? (The Wavefinder drops the FIC symbols in every 5th transmission frame )*/
@@ -87,12 +90,21 @@ struct dab_state_t
   int locked;
   int ens_info_shown;
   int okcount;
+  int badcount;
 
   /* Callback function to process a decoded ETI frame */
   void (* eti_callback)(uint8_t *eti);
+
+  /* statistics */
+  unsigned long stat_frames;      /* transmission frames demodulated */
+  unsigned long stat_fibs;        /* FIBs decoded */
+  unsigned long stat_fibs_ok;     /* FIBs with correct CRC */
+  unsigned long stat_lock_losses; /* FIC lock losses */
 };
 
 void init_dab_state(struct dab_state_t **dab, void* device_state, void (* eti_callback)(uint8_t *eti));
 void dab_process_frame(struct dab_state_t *dab);
+/* The demodulator lost synchronisation: drop the lock and the CIF history. */
+void dab_reset_sync(struct dab_state_t *dab);
 
 #endif

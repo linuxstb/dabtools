@@ -152,8 +152,8 @@ int sdr_demod(struct demapped_transmission_frame_t *tf, struct sdr_state_t *sdr)
       if ((i>255) && i!=1024 && i < 1793) {
         /* Frequency deinterleaving and QPSK demapping combined */  
         kk = rev_freq_deint_tab[k++];
-        dst[kk] = (sdr->symbols_d[j*2048+i][0]>0)?0:1;
-        dst[1536+kk] = (sdr->symbols_d[j*2048+i][1]>0)?1:0;
+        dst[kk] = (sdr->symbols_d[j*2048+i][0]>0)?0:255;
+        dst[1536+kk] = (sdr->symbols_d[j*2048+i][1]>0)?255:0;
       }
     }
     dst += 3072;

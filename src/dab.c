@@ -32,11 +32,27 @@ void init_dab_state(struct dab_state_t **dab, void* device_state, void (* eti_ca
 #endif
 }
 
+void dab_reset_sync(struct dab_state_t *dab)
+{
+  if (dab->locked) {
+    dab->stat_lock_losses++;
+    fprintf(stderr,"Lock lost, resetting ringbuffer\n");
+  }
+  dab->locked = 0;
+  dab->okcount = 0;
+  dab->badcount = 0;
+  dab->ncifs = 0;
+  dab->tfidx = 0;
+}
+
 void dab_process_frame(struct dab_state_t *dab)
 {
   int i;
 
   fic_decode(dab, &dab->tfs[dab->tfidx]);
+  dab->stat_frames++;
+  dab->stat_fibs += 12;
+  dab->stat_fibs_ok += dab->tfs[dab->tfidx].fibs.ok_count;
   if (dab->tfs[dab->tfidx].fibs.ok_count > 0) {
     //fprintf(stderr,"Decoded FIBs - ok_count=%d\n",dab->tfs[dab->tfidx].fibs.ok_count);
     fib_decode(&dab->tf_info,&dab->tfs[dab->tfidx].fibs,12);
@@ -44,6 +60,7 @@ void dab_process_frame(struct dab_state_t *dab)
   }
 
   if (dab->tfs[dab->tfidx].fibs.ok_count >= FIB_CRC_LOCK_VALUE_TRESHOLD) {
+    dab->badcount = 0;
     dab->okcount++;
     if ((dab->okcount >= FIB_CRC_LOCK_COUNT_TRESHOLD) && (!dab->locked)) { // certain amount of successive relatively perfect sets of FICs, we are locked.
       dab->locked = 1;
@@ -52,12 +69,9 @@ void dab_process_frame(struct dab_state_t *dab)
     }
   } else {
     dab->okcount = 0;
-    if (dab->locked) {
-      dab->locked = 0;
-      fprintf(stderr,"Lock lost, resetting ringbuffer\n");
-      dab->ncifs = 0;
-      dab->tfidx = 0;
-	  return;
+    if (dab->locked && ++dab->badcount >= FIB_CRC_UNLOCK_COUNT_TRESHOLD) {
+      dab_reset_sync(dab);
+      return;
     }
   }
 

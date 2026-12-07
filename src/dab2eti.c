@@ -20,17 +20,21 @@ david.may.muc@googlemail.com
 */
 
 
+#define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <pthread.h>
-#include <semaphore.h>
 #include <signal.h>
 #include <rtl-sdr.h>
 #include <unistd.h>
 #include "dab.h"
 #include "input_sdr.h"
 #include "input_wf.h"
+#include "iq_ring.h"
+#include "rdemod.h"
 
 /* Wavefinder state */
 static struct wavefinder_t  wf;
@@ -39,115 +43,269 @@ static struct wavefinder_t  wf;
 static struct sdr_state_t sdr;
 static rtlsdr_dev_t *dev = NULL;
 
-int do_exit = 0;
+volatile int do_exit = 0;
 
 static pthread_t demod_thread;
-static sem_t data_ready;
 
 #define AUTO_GAIN -100
 #define DEFAULT_ASYNC_BUF_NUMBER 32
+#define SAMPLE_RATE 2048000
+#define RING_SIZE (16 * 1024 * 1024)  /* ~4 s of IQ data */
 
-uint32_t corr_counter;
-uint32_t ccount=0;
+/* options */
+static int opt_old_demod = 0;
+static int opt_no_output = 0;
+static struct rdemod_cfg_t rdemod_cfg;
+
+/* sample source */
+typedef size_t (*src_read_fn)(void *ctx, uint8_t *dst, size_t len);
+static src_read_fn src_read;
+static void *src_ctx;
+static struct iq_ring_t ring;
+
+static unsigned long eti_frames = 0;
 
 static void sighandler(int signum)
 {
   fprintf(stderr, "Signal caught, exiting!\n");
   do_exit = 1;
-  rtlsdr_cancel_async(dev);
+  if (dev)
+    rtlsdr_cancel_async(dev);
+  iq_ring_set_eof(&ring);
 }
 
-static void *demod_thread_fn(void *arg)
+/* --------------------------------------------------------------------- */
+/* sample sources                                                          */
+
+static size_t ring_read(void *ctx, uint8_t *dst, size_t len)
 {
-  struct dab_state_t *dab = arg;
-  struct sdr_state_t *sdr = dab->device_state;
-  int i,j;
+  (void)ctx;
+  return iq_ring_read(&ring, dst, len);
+}
 
-  while (!do_exit) {
-    sem_wait(&data_ready);
-    int ok = sdr_demod(&dab->tfs[dab->tfidx], sdr);
-    if (ok) {
-      dab_process_frame(dab);
-    }
-    //dab_fic_parser(dab->fib,&sinfo,&ana);
-    // calculate error rates
-    //dab_analyzer_calculate_error_rates(&ana,dab);
+struct file_src_t {
+  FILE *f;
+  uint8_t pre[4096];
+  size_t pre_len, pre_pos;
+};
 
-    int prev_freq = sdr->frequency;
-    if (abs(sdr->coarse_freq_shift)>1) {
-      if (sdr->coarse_freq_shift<0)
-	sdr->frequency = sdr->frequency -1000;
-      else
-	sdr->frequency = sdr->frequency +1000;
-      
-      rtlsdr_set_center_freq(dev,sdr->frequency);
-      
-    }
-    
-    if (abs(sdr->coarse_freq_shift) ==1) {
-      
-      if (sdr->coarse_freq_shift<0)
-	sdr->frequency = sdr->frequency -rand() % 1000;
-      else
-	sdr->frequency = sdr->frequency +rand() % 1000;
-      
-      rtlsdr_set_center_freq(dev,sdr->frequency);
-      //fprintf(stderr,"new center freq : %i\n",rtlsdr_get_center_freq(dev));
-      
-    } 
-    if (abs(sdr->coarse_freq_shift)<1 && (abs(sdr->fine_freq_shift) > 50)) {
-      sdr->frequency = sdr->frequency + (sdr->fine_freq_shift/3);
-      rtlsdr_set_center_freq(dev,sdr->frequency);
-      //fprintf(stderr,"ffs : %f\n",sdr->fine_freq_shift);
+static size_t file_read(void *ctx, uint8_t *dst, size_t len)
+{
+  struct file_src_t *fs = ctx;
+  size_t done = 0;
+  if (do_exit)
+    return 0;
+  while (fs->pre_pos < fs->pre_len && done < len)
+    dst[done++] = fs->pre[fs->pre_pos++];
+  while (done < len) {
+    size_t n = fread(dst + done, 1, len - done, fs->f);
+    if (n == 0)
+      break;
+    done += n;
+  }
+  return done;
+}
 
+/* Open a raw uint8 IQ file. AbracaDABra .uff files (XML header) are
+   recognised and the header is skipped. */
+static int open_file_src(struct file_src_t *fs, const char *name)
+{
+  memset(fs, 0, sizeof(*fs));
+  fs->f = strcmp(name, "-") ? fopen(name, "rb") : stdin;
+  if (!fs->f) {
+    perror(name);
+    return -1;
+  }
+  fs->pre_len = fread(fs->pre, 1, sizeof(fs->pre), fs->f);
+  if (fs->pre_len >= 5 && memcmp(fs->pre, "<?xml", 5) == 0) {
+    size_t offset = 0;
+    char *p = memmem(fs->pre, fs->pre_len, "Datablock Offset=\"", 18);
+    if (p)
+      offset = strtoul(p + 18, NULL, 10);
+    if (offset == 0 || offset > fs->pre_len) {
+      fprintf(stderr, "Unsupported file header in %s\n", name);
+      return -1;
     }
-
-    //if (sdr->frequency != prev_freq) {
-    //  fprintf(stderr,"Adjusting centre-frequency to %dHz\n",sdr->frequency);
-    //}    
-    ccount += 1;
-    if (ccount == 10) {
-      ccount = 0;
-      //print_status(dab);
-    }
+    fs->pre_pos = offset;
+    fprintf(stderr, "Skipping %zu byte XML header of %s\n", offset, name);
   }
   return 0;
 }
 
 static void rtlsdr_callback(uint8_t *buf, uint32_t len, void *ctx)
 {
-  struct sdr_state_t *sdr = ctx;
-  int dr_val;
-  if (do_exit) {
-    return;}
-  if (!ctx) {
-    return;}
-  memcpy(sdr->input_buffer,buf,len);
-  sdr->input_buffer_len = len;
-  sem_getvalue(&data_ready, &dr_val);
-  if (!dr_val) {
-    sem_post(&data_ready);}
+  (void)ctx;
+  if (do_exit)
+    return;
+  iq_ring_write(&ring, buf, len);
 }
 
 static void eti_callback(uint8_t* eti)
 {
-  write(1, eti, 6144);
+  eti_frames++;
+  if (!opt_no_output) {
+    if (write(1, eti, 6144) != 6144)
+      do_exit = 1;
+  }
+}
+
+/* --------------------------------------------------------------------- */
+/* new demodulator                                                         */
+
+static void *rdemod_thread_fn(void *arg)
+{
+  struct dab_state_t *dab = arg;
+  struct rdemod_t *rd = rdemod_create(&rdemod_cfg, src_read, src_ctx);
+  uint64_t overflows = 0;
+  unsigned long resyncs = 0;
+
+  if (!rd) {
+    fprintf(stderr, "Failed to create demodulator\n");
+    do_exit = 1;
+    return NULL;
+  }
+  while (!do_exit) {
+    uint64_t o = iq_ring_overflows(&ring);
+    if (o != overflows) {
+      fprintf(stderr, "Input overflow (demodulator too slow), resynchronising\n");
+      overflows = o;
+      rdemod_resync(rd);
+    }
+    int r = rdemod_next_frame(rd, &dab->tfs[dab->tfidx]);
+    if (r < 0)
+      break;
+    if (rdemod_resyncs(rd) != resyncs) {
+      /* the sample timing jumped: the CIF history is useless now */
+      resyncs = rdemod_resyncs(rd);
+      dab_reset_sync(dab);
+      if (r == 1)
+        continue;
+    }
+    if (r == 1)
+      dab_process_frame(dab);
+  }
+  rdemod_destroy(rd);
+  do_exit = 1;
+  if (dev)
+    rtlsdr_cancel_async(dev);
+  return NULL;
+}
+
+/* --------------------------------------------------------------------- */
+/* original demodulator (kept for comparison, option -o)                   */
+
+/* Frequency correction of the original code: it re-tunes the receiver.
+   Returns 1 if sdr->frequency was changed. */
+static int old_freq_control(struct sdr_state_t *s)
+{
+  int prev = s->frequency;
+  if (abs(s->coarse_freq_shift) > 1) {
+    if (s->coarse_freq_shift < 0)
+      s->frequency = s->frequency - 1000;
+    else
+      s->frequency = s->frequency + 1000;
+  }
+  if (abs(s->coarse_freq_shift) == 1) {
+    if (s->coarse_freq_shift < 0)
+      s->frequency = s->frequency - rand() % 1000;
+    else
+      s->frequency = s->frequency + rand() % 1000;
+  }
+  if (abs(s->coarse_freq_shift) < 1 && (fabs(s->fine_freq_shift) > 50)) {
+    s->frequency = s->frequency + (s->fine_freq_shift / 3);
+  }
+  return s->frequency != (uint32_t)prev;
+}
+
+static void *old_demod_thread_fn(void *arg)
+{
+  struct dab_state_t *dab = arg;
+  struct sdr_state_t *s = dab->device_state;
+  const uint32_t f0 = s->frequency;
+  double phase = 0;
+
+  while (!do_exit) {
+    size_t n = src_read(src_ctx, s->input_buffer, DEFAULT_BUF_LENGTH);
+    if (n < DEFAULT_BUF_LENGTH)
+      break;
+    s->input_buffer_len = n;
+
+    if (!dev && s->frequency != f0) {
+      /* file input: emulate the re-tuning by a frequency shift */
+      double df = (double)s->frequency - (double)f0;
+      double step = -2.0 * M_PI * df / SAMPLE_RATE;
+      for (size_t i = 0; i < n; i += 2) {
+        double re = s->input_buffer[i] - 127.5, im = s->input_buffer[i + 1] - 127.5;
+        double c = cos(phase), si = sin(phase);
+        double r2 = re * c - im * si + 127.5, i2 = re * si + im * c + 127.5;
+        s->input_buffer[i] = (uint8_t)(r2 < 0 ? 0 : r2 > 255 ? 255 : lrint(r2));
+        s->input_buffer[i + 1] = (uint8_t)(i2 < 0 ? 0 : i2 > 255 ? 255 : lrint(i2));
+        phase = fmod(phase + step, 2.0 * M_PI);
+      }
+    }
+
+    int ok = sdr_demod(&dab->tfs[dab->tfidx], s);
+    if (ok)
+      dab_process_frame(dab);
+
+    if (old_freq_control(s) && dev)
+      rtlsdr_set_center_freq(dev, s->frequency);
+  }
+  do_exit = 1;
+  if (dev)
+    rtlsdr_cancel_async(dev);
+  return NULL;
+}
+
+/* --------------------------------------------------------------------- */
+
+static void install_signal_handlers(void)
+{
+  struct sigaction sigact;
+  sigact.sa_handler = sighandler;
+  sigemptyset(&sigact.sa_mask);
+  sigact.sa_flags = 0;
+  sigaction(SIGINT, &sigact, NULL);
+  sigaction(SIGTERM, &sigact, NULL);
+  sigaction(SIGQUIT, &sigact, NULL);
+  sigaction(SIGPIPE, &sigact, NULL);
+}
+
+static void start_demod(struct dab_state_t *dab)
+{
+  if (opt_old_demod) {
+    fprintf(stderr, "Using original demodulator\n");
+    sdr_init(&sdr);
+    pthread_create(&demod_thread, NULL, old_demod_thread_fn, (void *)dab);
+  } else {
+    pthread_create(&demod_thread, NULL, rdemod_thread_fn, (void *)dab);
+  }
+}
+
+static int do_file_decode(struct dab_state_t* dab, const char *name, int frequency)
+{
+  static struct file_src_t fs;
+  if (open_file_src(&fs, name) < 0)
+    return 1;
+  src_read = file_read;
+  src_ctx = &fs;
+  memset(&sdr, 0, sizeof(struct sdr_state_t));
+  sdr.frequency = frequency;
+  install_signal_handlers();
+  start_demod(dab);
+  pthread_join(demod_thread, NULL);
+  return 0;
 }
 
 static int do_sdr_decode(struct dab_state_t* dab, int frequency, int gain)
 {
-  struct sigaction sigact;
   uint32_t dev_index = 0;
   int32_t device_count;
   int i,r;
   char vendor[256], product[256], serial[256];
-  uint32_t samp_rate = 2048000;
 
   memset(&sdr,0,sizeof(struct sdr_state_t));
-
   sdr.frequency = frequency;
-
-  //fprintf(stderr,"%i\n",sdr.frequency);
 
   /*---------------------------------------------------
     Looking for device and open connection
@@ -164,9 +322,9 @@ static int do_sdr_decode(struct dab_state_t* dab, int frequency, int gain)
     fprintf(stderr, "  %d:  %s, %s, SN: %s\n", i, vendor, product, serial);
   }
   fprintf(stderr, "\n");
-  
+
   fprintf(stderr, "Using device %d: %s\n",dev_index, rtlsdr_get_device_name(dev_index));
-  
+
   r = rtlsdr_open(&dev, dev_index);
   if (r < 0) {
     fprintf(stderr, "Failed to open rtlsdr device #%d.\n", dev_index);
@@ -180,24 +338,20 @@ static int do_sdr_decode(struct dab_state_t* dab, int frequency, int gain)
     fprintf(stderr, "%.1f ", gains[i] / 10.0);
   fprintf(stderr, "\n");
 
-  /*-------------------------------------------------
-    Set Frequency & Sample Rate
-    --------------------------------------------------*/
   /* Set the sample rate */
-  r = rtlsdr_set_sample_rate(dev, samp_rate);
+  r = rtlsdr_set_sample_rate(dev, SAMPLE_RATE);
   if (r < 0)
     fprintf(stderr, "WARNING: Failed to set sample rate.\n");
-  
-  /* Set the frequency */
+
+  /* Set the frequency. The new demodulator corrects frequency offsets in
+     software and never re-tunes the receiver. */
   r = rtlsdr_set_center_freq(dev, sdr.frequency);
   if (r < 0)
     fprintf(stderr, "WARNING: Failed to set center freq.\n");
   else
     fprintf(stderr, "Tuned to %u Hz.\n", sdr.frequency);
 
-  /*------------------------------------------------
-    Setting gain  
-    -------------------------------------------------*/
+  /* Setting gain */
   if (gain == AUTO_GAIN) {
     r = rtlsdr_set_tuner_gain_mode(dev, 0);
   } else {
@@ -211,39 +365,27 @@ static int do_sdr_decode(struct dab_state_t* dab, int frequency, int gain)
   } else {
     fprintf(stderr, "Tuner gain set to %0.2f dB.\n", gain/10.0);
   }
-  /*-----------------------------------------------
-  /  Reset endpoint (mandatory) 
-  ------------------------------------------------*/
+
+  /* Reset endpoint (mandatory) */
   r = rtlsdr_reset_buffer(dev);
-  /*-----------------------------------------------
-  / Signal handler
-  ------------------------------------------------*/
-  sigact.sa_handler = sighandler;
-  sigemptyset(&sigact.sa_mask);
-  sigact.sa_flags = 0;
-  sigaction(SIGINT, &sigact, NULL);
-  sigaction(SIGTERM, &sigact, NULL);
-  sigaction(SIGQUIT, &sigact, NULL);
-  sigaction(SIGPIPE, &sigact, NULL);
-  /*-----------------------------------------------
-  / start demod thread & rtl read 
-  -----------------------------------------------*/
+
+  install_signal_handlers();
 
   fprintf(stderr,"Waiting for sync...\n");
 
-  sdr_init(&sdr);
-  //dab_fic_parser_init(&sinfo);
-  //dab_analyzer_init(&ana);
-  pthread_create(&demod_thread, NULL, demod_thread_fn, (void *)(dab));
-  rtlsdr_read_async(dev, rtlsdr_callback, (void *)(&sdr),
-			      DEFAULT_ASYNC_BUF_NUMBER, DEFAULT_BUF_LENGTH);
+  src_read = ring_read;
+  src_ctx = NULL;
+  start_demod(dab);
+  r = rtlsdr_read_async(dev, rtlsdr_callback, NULL,
+                        DEFAULT_ASYNC_BUF_NUMBER, DEFAULT_BUF_LENGTH);
 
   if (do_exit) {
     fprintf(stderr, "\nUser cancel, exiting...\n");}
   else {
     fprintf(stderr, "\nLibrary error %d, exiting...\n", r);}
-  rtlsdr_cancel_async(dev);
-  //dab_demod_close(&dab);
+  do_exit = 1;
+  iq_ring_set_eof(&ring);
+  pthread_join(demod_thread, NULL);
   rtlsdr_close(dev);
   return 1;
 }
@@ -271,24 +413,77 @@ static int do_wf_decode(struct dab_state_t* dab, int frequency)
   }
 }
 
-void usage(void)
+
+static void usage(void)
 {
-  fprintf(stderr,"Usage: dab2eti frequency [gain]\n");
+  fprintf(stderr,
+    "Usage: dab2eti [options] frequency [gain]\n"
+    "       dab2eti [options] -f file [frequency]\n"
+    "\n"
+    "  frequency   centre frequency in Hz, e.g. 178352000 for 5C\n"
+    "  gain        tuner gain in tenths of dB (default: automatic)\n"
+    "\n"
+    "Options:\n"
+    "  -f FILE     read raw uint8 I/Q at 2.048 MS/s from FILE ('-' = stdin)\n"
+    "              instead of an RTL-SDR (AbracaDABra .uff headers are skipped)\n"
+    "  -o          use the original rtl-dab demodulator (for comparison)\n"
+    "  -v          print demodulator status to stderr\n"
+    "  -n          do not write ETI to stdout (statistics only)\n"
+    "  -a AMP      soft-bit amplitude, default %.0f\n"
+    "  -b N        FFT window advance into the guard interval, default %d samples\n",
+    rdemod_cfg.soft_amp, rdemod_cfg.backoff);
+}
+
+static void print_stats(struct dab_state_t *dab)
+{
+  fprintf(stderr, "dab2eti statistics: %lu frames, FIBs ok %lu/%lu (%.2f%%), FIC lock losses %lu, ETI frames %lu\n",
+          dab->stat_frames, dab->stat_fibs_ok, dab->stat_fibs,
+          dab->stat_fibs ? 100.0 * dab->stat_fibs_ok / dab->stat_fibs : 0.0,
+          dab->stat_lock_losses, eti_frames);
 }
 
 int main(int argc, char* argv[])
 {
-  int frequency;
+  int frequency = 0;
   int gain = AUTO_GAIN;
+  const char *file = NULL;
   struct dab_state_t* dab;
+  int c;
 
-  if ((argc < 2) || (argc > 3)) {
+  rdemod_default_cfg(&rdemod_cfg);
+
+  while ((c = getopt(argc, argv, "+f:ovna:b:h")) != -1) {
+    switch (c) {
+    case 'f': file = optarg; break;
+    case 'o': opt_old_demod = 1; break;
+    case 'v': rdemod_cfg.verbose = 1; break;
+    case 'n': opt_no_output = 1; break;
+    case 'a': rdemod_cfg.soft_amp = atof(optarg); break;
+    case 'b': rdemod_cfg.backoff = atoi(optarg); break;
+    default: usage(); return 1;
+    }
+  }
+
+  int npos = argc - optind;
+  if ((!file && (npos < 1 || npos > 2)) || (file && npos > 1)) {
     usage();
     return 1;
   }
+  if (npos >= 1) frequency = atoi(argv[optind]);
+  if (npos >= 2) gain = atoi(argv[optind + 1]);
 
-  frequency = atoi(argv[1]);
-  if (argc > 2) { gain = atoi(argv[2]); }
+  if (iq_ring_init(&ring, RING_SIZE) < 0) {
+    fprintf(stderr, "Out of memory\n");
+    return 1;
+  }
+
+  if (file) {
+    init_dab_state(&dab,&sdr,eti_callback);
+    dab->device_type = DAB_DEVICE_RTLSDR;
+    int r = do_file_decode(dab, file, frequency);
+    print_stats(dab);
+    return r;
+  }
 
   if (wf_open(&wf,"/dev/wavefinder0") >= 0) {
     init_dab_state(&dab,&wf,eti_callback);
@@ -298,5 +493,7 @@ int main(int argc, char* argv[])
     init_dab_state(&dab,&sdr,eti_callback);
     dab->device_type = DAB_DEVICE_RTLSDR;
     do_sdr_decode(dab,frequency,gain);
+    print_stats(dab);
   }
+  return 0;
 }

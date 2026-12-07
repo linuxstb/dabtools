@@ -1,6 +1,6 @@
 CC=gcc
 CFLAGS=-O3 -W -Wall -g
-LDFLAGS=-lm -lfftw3 -lpthread -g
+LDFLAGS=-lm -lfftw3 -lfftw3f -lpthread -g
 
 CFLAGS+=$(shell pkg-config --cflags librtlsdr)
 LDFLAGS+=$(shell pkg-config --libs librtlsdr)
@@ -16,7 +16,7 @@ else
 endif
 
 
-OBJS=wf_sync.o wf_prstables.o wf_maths.o fic.o misc.o dab_tables.o input_wf.o depuncture.o input_sdr.o sdr_fifo.o sdr_sync.o dab.o $(VITERBI_OBJS)
+OBJS=wf_sync.o wf_prstables.o wf_maths.o fic.o misc.o dab_tables.o input_wf.o depuncture.o input_sdr.o rdemod.o iq_ring.o sdr_fifo.o sdr_sync.o dab.o $(VITERBI_OBJS)
 
 all: dab2eti eti2mpa
 
