@@ -68,10 +68,12 @@ static unsigned long eti_frames = 0;
 static void sighandler(int signum)
 {
   fprintf(stderr, "Signal caught, exiting!\n");
+  (void)signum;
   do_exit = 1;
+  /* The ring is closed by the main thread once rtlsdr_read_async() has
+     returned; taking its mutex here could deadlock with the USB callback. */
   if (dev)
     rtlsdr_cancel_async(dev);
-  iq_ring_set_eof(&ring);
 }
 
 /* --------------------------------------------------------------------- */
