@@ -454,7 +454,7 @@ unsigned int nbits	/* Number of output bits */
 //-----
 int init_viterbi()
 {
-    int amp = 1;
+    int amp = 40;   /* soft input: 128 +- 40 nominal (see rdemod soft_amp) */
     double noise = 1.0;
 
     gen_met(mettab,amp,noise,0.,4);

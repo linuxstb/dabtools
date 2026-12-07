@@ -33,8 +33,8 @@ static void wf_demap_symbol(uint8_t* dst, uint8_t* src)
       qq = rev_freq_deint_tab[q++];
 
       /* Frequency deinterleaving and qpsk demapping combined */
-      dst[qq] = (k >> (j--)) & 1;
-      dst[qq+1536] = (k >> j) & 1;
+      dst[qq] = ((k >> (j--)) & 1) ? 255 : 0;
+      dst[qq+1536] = ((k >> j) & 1) ? 255 : 0;
     }
   }
 }

@@ -115,10 +115,44 @@ e.g. to record an ensemble broadcasting at 218.640MHz with 9dB gain:
 dab2eti will display the list of supported gain values - each tuner
 supports a different set of gain values.
 
+### Demodulator
+
+dab2eti uses a soft-decision OFDM demodulator (`src/rdemod.c`):
+
+* acquisition from the null symbol, fractional frequency offset from the
+  guard interval, integer carrier offset from a differential correlation
+  with the phase reference symbol (+/- 35 kHz)
+* timing from the channel impulse response, aligned to the first
+  significant path, so that SFN echoes stay inside the guard interval;
+  the sampling clock offset of the stick is tracked
+* frequency correction in software (the tuner is never re-tuned) with a
+  loop gain that decreases after lock and is frozen on bad frames
+* lock hysteresis in the demodulator (+1 per good frame, -40 per bad one)
+  and for the FIC lock (8 bad frames in a row before the CIF history is
+  flushed), so short fades do not cause gaps
+* soft bits (amplitude weighted D-QPSK, erasures on signal drop-outs)
+  instead of hard decisions for the Viterbi decoder
+* lossless sample buffer between the USB callback and the demodulator
+
+Options:
+
+    dab2eti [options] frequency [gain]
+    dab2eti [options] -f file [frequency]
+
+    -f FILE   read raw uint8 I/Q at 2.048 MS/s from FILE ('-' = stdin);
+              AbracaDABra .uff headers are skipped
+    -o        use the original rtl-dab demodulator (for comparison)
+    -v        print demodulator status (SNR, frequency, clock offset, ...)
+    -n        statistics only, no ETI output
+    -a AMP    soft-bit amplitude (default 40)
+    -b N      FFT window advance into the guard interval (default 24)
+
+The command line `dab2eti frequency [gain]` used by DABlin is unchanged.
+
 
 ## Building
 
-dabtools requires librtlsdr and libfftw3.  The former can be found at
+dabtools requires librtlsdr and libfftw3 (double and single precision).  The former can be found at
 http://sdr.osmocom.org/trac/wiki/rtl-sdr and the latter should be
 available via your distribution's package manage (e.g. libfftw3-dev).
 
